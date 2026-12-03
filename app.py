@@ -1,533 +1,349 @@
 import calendar
-from datetime import date, datetime
-import io
+from datetime import date
+import json
 
 import pandas as pd
 import streamlit as st
 from supabase import create_client
+from openai import OpenAI
 
-# MY MONEY - 멀티유저 AI 가계부 기본 버전
-# Supabase Auth + 사용자별 RLS 데이터 저장
-# Streamlit Community Cloud 배포 시 App settings > Secrets에 아래 형식으로 입력:
-#
-# [supabase]
-# url = "https://YOUR_PROJECT_REF.supabase.co"
-# anon_key = "YOUR_SUPABASE_PUBLISHABLE_OR_ANON_KEY"
-#
-# service_role 키는 절대 사용하지 마세요.
+st.set_page_config(page_title="MY MONEY", page_icon="💚", layout="centered")
 
-st.set_page_config(
-    page_title="MY MONEY | 나만의 가계부",
-    page_icon="💚",
-    layout="centered",
-    initial_sidebar_state="collapsed",
-)
+st.markdown("""
+<style>
+@import url('https://fonts.googleapis.com/css2?family=Noto+Sans+KR:wght@400;500;600;700;800&display=swap');
+html, body, [class*="css"] {font-family:'Noto Sans KR',sans-serif;}
+.stApp {background:#f7f5eb;}
+.hero {background:linear-gradient(135deg,#174b37,#0d3829);color:white;padding:1.25rem;border-radius:20px;margin:.2rem 0 1rem;}
+.metric {background:#fffef8;border:1px solid #e8e4d5;border-radius:16px;padding:1rem;}
+.stButton>button[kind="primary"] {background:#174b37;border-color:#174b37;}
+</style>
+""", unsafe_allow_html=True)
 
-st.markdown(
-    """
-    <style>
-    @import url('https://fonts.googleapis.com/css2?family=Noto+Sans+KR:wght@400;500;600;700;800&display=swap');
-    html, body, [class*="css"] { font-family: 'Noto Sans KR', sans-serif; }
-    .stApp { background: #f7f5eb; }
-    [data-testid="stHeader"] { background: rgba(247,245,235,0.9); }
-    .hero {
-        background: linear-gradient(135deg, #174b37, #0d3829);
-        color: white; padding: 1.35rem; border-radius: 22px; margin: .25rem 0 1rem 0;
-    }
-    .hero-kicker { font-size: .72rem; letter-spacing: .18em; opacity: .8; font-weight: 700; }
-    .hero-total { font-size: 2rem; font-weight: 800; margin: .25rem 0 .7rem 0; }
-    .metric-card {
-        background: #fffef8; border: 1px solid #e8e4d5; border-radius: 17px;
-        padding: 1rem; min-height: 112px;
-    }
-    .metric-label { color: #66746a; font-size: .82rem; }
-    .metric-value { color: #183e30; font-size: 1.35rem; font-weight: 800; margin-top: .3rem; }
-    .muted { color: #758078; font-size: .82rem; }
-    .stButton > button[kind="primary"] {
-        background: #174b37; border-color: #174b37; border-radius: 12px;
-    }
-    </style>
-    """,
-    unsafe_allow_html=True,
-)
-
-FIXED_CATEGORIES = ["보험", "주택담보대출", "관리비", "통신비", "저축·투자", "정기구독", "기타 고정비"]
-LIVING_CATEGORIES = ["식비", "카페·간식", "쇼핑", "교통", "의료", "반려동물", "문화·여가", "여행", "경조사", "기타 생활비"]
-INCOME_CATEGORIES = ["급여", "상여금", "용돈", "환급", "기타 수입"]
+DEFAULT_CATEGORIES = [
+    ("보험", "고정비"), ("주택담보대출", "고정비"), ("관리비", "고정비"),
+    ("통신비", "고정비"), ("저축·투자", "고정비"), ("정기구독", "고정비"),
+    ("기타 고정비", "고정비"), ("식비", "생활비"), ("카페·간식", "생활비"),
+    ("쇼핑", "생활비"), ("교통", "생활비"), ("의료", "생활비"),
+    ("반려동물", "생활비"), ("문화·여가", "생활비"), ("여행", "생활비"),
+    ("경조사", "생활비"), ("기타 생활비", "생활비")
+]
 PAYMENT_METHODS = ["일반 결제", "온누리상품권", "광주상생카드", "현금", "체크카드", "신용카드", "계좌이체", "기타"]
 DISCOUNT_RATES = {"온누리상품권": 0.07, "광주상생카드": 0.10}
 
+def won(v):
+    return f"{int(round(v or 0)):,}원"
 
-def money(value):
-    return f"{int(round(value or 0)):,}원"
-
-
-def get_supabase_config():
-    try:
-        url = st.secrets["supabase"]["url"].strip()
-        key = st.secrets["supabase"]["anon_key"].strip()
-        if not url or not key:
-            raise ValueError("Supabase URL 또는 anon/publishable key가 비어 있습니다.")
-        return url, key
-    except Exception as exc:
-        st.error("Supabase 연결 설정을 찾을 수 없어요. Streamlit Cloud의 App settings → Secrets에 설정을 입력해 주세요.")
-        st.code('[supabase]\nurl = "https://프로젝트ID.supabase.co"\nanon_key = "Supabase의 publishable 또는 anon key"')
-        st.caption("service_role 비밀키는 입력하지 마세요.")
-        st.stop()
-
-
-def make_client():
-    url, key = get_supabase_config()
+def supabase_client():
+    url = st.secrets["supabase"]["url"].strip()
+    key = st.secrets["supabase"]["anon_key"].strip()
     return create_client(url, key)
 
-
-def persist_auth_session(client, auth_response):
-    session = getattr(auth_response, "session", None)
-    user = getattr(auth_response, "user", None)
-    if session:
-        st.session_state["access_token"] = session.access_token
-        st.session_state["refresh_token"] = session.refresh_token
-        st.session_state["user_id"] = user.id if user else session.user.id
-        st.session_state["user_email"] = user.email if user else session.user.email
-        return True
-    return False
-
-
-def restore_auth_session(client):
-    access = st.session_state.get("access_token")
-    refresh = st.session_state.get("refresh_token")
-    if not access or not refresh:
+def set_session(resp):
+    sess, user = getattr(resp, "session", None), getattr(resp, "user", None)
+    if not sess:
         return False
+    st.session_state.access_token = sess.access_token
+    st.session_state.refresh_token = sess.refresh_token
+    st.session_state.user_id = user.id if user else sess.user.id
+    st.session_state.user_email = user.email if user else sess.user.email
+    return True
+
+def restore_session(client):
     try:
-        response = client.auth.set_session(access, refresh)
-        session = getattr(response, "session", None)
-        user = getattr(response, "user", None)
-        if session:
-            st.session_state["access_token"] = session.access_token
-            st.session_state["refresh_token"] = session.refresh_token
+        if not st.session_state.get("access_token") or not st.session_state.get("refresh_token"):
+            return False
+        resp = client.auth.set_session(st.session_state.access_token, st.session_state.refresh_token)
+        sess, user = getattr(resp, "session", None), getattr(resp, "user", None)
+        if sess:
+            st.session_state.access_token, st.session_state.refresh_token = sess.access_token, sess.refresh_token
         if user:
-            st.session_state["user_id"] = user.id
-            st.session_state["user_email"] = user.email
+            st.session_state.user_id, st.session_state.user_email = user.id, user.email
         return bool(st.session_state.get("user_id"))
     except Exception:
-        for key in ("access_token", "refresh_token", "user_id", "user_email"):
-            st.session_state.pop(key, None)
+        for k in ("access_token", "refresh_token", "user_id", "user_email"):
+            st.session_state.pop(k, None)
         return False
 
-
-def save_latest_session(client):
-    try:
-        session = client.auth.get_session()
-        if session:
-            st.session_state["access_token"] = session.access_token
-            st.session_state["refresh_token"] = session.refresh_token
-    except Exception:
-        pass
-
-
-def auth_screen(client):
-    st.markdown(
-        """
-        <div class="hero">
-          <div class="hero-kicker">MY MONEY</div>
-          <div style="font-size:1.55rem;font-weight:800;">나만의 AI 가계부</div>
-          <div style="opacity:.85;">가입하고 나만의 재정 관리를 시작하세요.</div>
-        </div>
-        """,
-        unsafe_allow_html=True,
-    )
-    login_tab, signup_tab = st.tabs(["로그인", "회원가입"])
-
-    with login_tab:
-        with st.form("login_form"):
-            email = st.text_input("이메일", placeholder="name@example.com")
-            password = st.text_input("비밀번호", type="password")
-            submitted = st.form_submit_button("로그인", type="primary", use_container_width=True)
-        if submitted:
+def auth_page(client):
+    st.markdown('<div class="hero"><b>MY MONEY</b><h2>나만의 지출 관리</h2>가입하고 나만의 가계부를 시작해요.</div>', unsafe_allow_html=True)
+    a, b = st.tabs(["로그인", "회원가입"])
+    with a:
+        with st.form("login"):
+            email = st.text_input("이메일")
+            pw = st.text_input("비밀번호", type="password")
+            ok = st.form_submit_button("로그인", type="primary", use_container_width=True)
+        if ok:
             try:
-                response = client.auth.sign_in_with_password({"email": email.strip(), "password": password})
-                if persist_auth_session(client, response):
-                    st.success("로그인 성공!")
+                if set_session(client.auth.sign_in_with_password({"email":email.strip(),"password":pw})):
                     st.rerun()
-                st.error("로그인 세션을 만들지 못했어요. 이메일 인증 여부를 확인해 주세요.")
-            except Exception as exc:
-                st.error(f"로그인에 실패했어요. 이메일과 비밀번호를 확인해 주세요. ({exc})")
-
-    with signup_tab:
-        with st.form("signup_form"):
-            display_name = st.text_input("표시 이름", placeholder="내 이름 또는 별명")
-            email_new = st.text_input("이메일", placeholder="name@example.com", key="signup_email")
-            password_new = st.text_input("비밀번호", type="password", key="signup_password")
-            password_confirm = st.text_input("비밀번호 확인", type="password")
-            submitted_new = st.form_submit_button("회원가입", type="primary", use_container_width=True)
-        if submitted_new:
-            if not email_new.strip() or not password_new:
-                st.error("이메일과 비밀번호를 입력해 주세요.")
-            elif password_new != password_confirm:
-                st.error("비밀번호가 서로 일치하지 않아요.")
-            elif len(password_new) < 8:
-                st.error("비밀번호는 8자 이상으로 설정해 주세요.")
+                st.error("이메일 인증 후 다시 로그인해 주세요.")
+            except Exception:
+                st.error("로그인에 실패했어요. 이메일과 비밀번호를 확인해 주세요.")
+    with b:
+        with st.form("signup"):
+            name = st.text_input("표시 이름(선택)")
+            email2 = st.text_input("이메일", key="signup_email")
+            pw2 = st.text_input("비밀번호(8자 이상)", type="password", key="signup_pw")
+            pw3 = st.text_input("비밀번호 확인", type="password")
+            ok2 = st.form_submit_button("회원가입", type="primary", use_container_width=True)
+        if ok2:
+            if len(pw2) < 8 or pw2 != pw3 or not email2.strip():
+                st.error("이메일을 입력하고, 비밀번호를 8자 이상으로 동일하게 입력해 주세요.")
             else:
                 try:
-                    response = client.auth.sign_up({
-                        "email": email_new.strip(),
-                        "password": password_new,
-                        "options": {"data": {"display_name": display_name.strip()}},
-                    })
-                    if persist_auth_session(client, response):
-                        st.success("회원가입 및 로그인 성공!")
+                    res = client.auth.sign_up({"email":email2.strip(),"password":pw2,"options":{"data":{"display_name":name.strip()}}})
+                    if set_session(res):
                         st.rerun()
-                    else:
-                        st.success("회원가입 요청을 완료했어요. 이메일 인증 링크를 확인한 뒤 로그인해 주세요.")
-                except Exception as exc:
-                    st.error(f"회원가입에 실패했어요. 입력 내용을 확인해 주세요. ({exc})")
+                    st.success("가입 요청 완료! 이메일 인증 링크를 확인한 뒤 로그인해 주세요.")
+                except Exception as e:
+                    st.error(f"회원가입 실패: {e}")
+    st.caption("계정별 데이터는 서로 분리되어 저장됩니다.")
 
-    st.caption("각 계정의 가계부 데이터는 서로 분리되어 저장됩니다.")
+def load_categories(client, uid):
+    rows = client.table("user_categories").select("*").eq("user_id",uid).order("created_at").execute().data or []
+    if not rows:
+        seed = [{"user_id":uid,"name":n,"budget_type":t} for n,t in DEFAULT_CATEGORIES]
+        try:
+            client.table("user_categories").insert(seed).execute()
+            rows = client.table("user_categories").select("*").eq("user_id",uid).order("created_at").execute().data or []
+        except Exception:
+            st.error("카테고리 테이블 설정이 필요해요. 함께 제공한 SQL을 Supabase에서 먼저 실행해 주세요.")
+            st.stop()
+    return rows
 
+def month_data(client, uid, month):
+    last = calendar.monthrange(int(month[:4]), int(month[5:]))[1]
+    tx = client.table("transactions").select("*").eq("user_id",uid).gte("tx_date",f"{month}-01").lte("tx_date",f"{month}-{last:02d}").order("tx_date",desc=True).execute().data or []
+    bud = client.table("budgets").select("*").eq("user_id",uid).eq("month",month).limit(1).execute().data or []
+    cb = client.table("category_budgets").select("*").eq("user_id",uid).eq("month",month).execute().data or []
+    return tx, (bud[0] if bud else {}), cb
 
-def fetch_month_data(client, user_id, month):
-    year, mon = map(int, month.split("-"))
-    last_day = calendar.monthrange(year, mon)[1]
-    tx_response = (
-        client.table("transactions")
-        .select("*")
-        .eq("user_id", user_id)
-        .gte("tx_date", f"{month}-01")
-        .lte("tx_date", f"{month}-{last_day:02d}")
-        .order("tx_date", desc=True)
-        .order("id", desc=True)
-        .execute()
-    )
-    budget_response = (
-        client.table("budgets")
-        .select("*")
-        .eq("user_id", user_id)
-        .eq("month", month)
-        .limit(1)
-        .execute()
-    )
-    category_response = (
-        client.table("category_budgets")
-        .select("*")
-        .eq("user_id", user_id)
-        .eq("month", month)
-        .execute()
-    )
-    return tx_response.data or [], (budget_response.data or []), (category_response.data or [])
-
-
-def save_profile_if_needed(client, user_id):
+def coach_text(api_key, model, prompt, fallback):
+    if not api_key:
+        return fallback + "\n\n(실제 생성형 AI를 사용하려면 Streamlit Secrets에 OPENAI_API_KEY를 추가해 주세요.)"
     try:
-        client.table("profiles").upsert(
-            {"user_id": user_id, "display_name": st.session_state.get("display_name", "")},
-            on_conflict="user_id",
-        ).execute()
-    except Exception:
-        # 프로필 저장 실패가 핵심 가계부 기능을 막지 않도록 합니다.
-        pass
+        client = OpenAI(api_key=api_key)
+        result = client.responses.create(model=model, instructions=(
+            "너는 MY MONEY의 친근하고 다정한 재정 코치야. 한국어 반말로 자연스럽게 말해. "
+            "매번 3~4문장으로, 먼저 사실을 짚고 왜 그런지 설명한 뒤 부담스럽지 않은 실천 조언을 해. "
+            "합리적인 소비는 칭찬하고 과도하게 꾸짖지 마. 제공된 숫자만 근거로 삼고 모르는 사실은 추측하지 마. "
+            "투자·대출·세금에 대해 단정적 전문 조언을 하지 마."
+        ), input=prompt, max_output_tokens=350)
+        return result.output_text.strip() or fallback
+    except Exception as e:
+        return fallback + f"\n\nAI 연결에 실패했어. API 설정을 확인해 줘. ({type(e).__name__})"
 
+def fallback_feedback(desc, amount, category, total, budget, spent, discount):
+    if discount:
+        return f"오, 이번 결제는 할인으로 {won(discount)} 아꼈네! 실제 부담액 기준으로 기록했어. {category} 지출 누계는 {won(spent)}이고 예산 {won(budget)}과 비교하면서 보면 좋아. 이런 할인은 잘 활용하되, 할인 때문에 원래 계획에 없던 소비가 늘지만 않게 살펴보자."
+    if budget > 0 and spent > budget:
+        return f"이번 {desc} 지출까지 반영하니 {category} 예산을 {won(spent-budget)} 넘겼어. 그렇다고 이번 한 번의 소비만으로 실패라고 볼 필요는 없어. 다음 지출을 결정하기 전에 이번 달 남은 기간에 꼭 필요한 항목부터 확인해 보자. 다른 카테고리 예산에 여유가 있는지도 같이 살펴보면 좋아."
+    if budget > 0:
+        return f"{desc} 지출 기록 완료! {category} 누계는 {won(spent)}으로 예산 {won(budget)}의 약 {spent/budget*100:.0f}%를 사용했어. 지금처럼 기록을 남기면 어디에 돈이 쓰이는지 파악하기 쉬워져. 남은 예산 {won(max(0,budget-spent))}을 기준으로 다음 소비를 계획해 보자."
+    return f"{desc} 지출 잘 기록했어! {category} 누계는 {won(spent)}이야. 아직 이 카테고리 예산을 정하지 않았다면 한두 달 소비 흐름을 본 뒤 현실적인 금액으로 설정해도 좋아. 기록을 꾸준히 쌓는 것부터 아주 잘하고 있어."
 
-def main_app(client, user_id):
-    email = st.session_state.get("user_email", "")
+def main_app(client, uid):
     today = date.today()
-    current_month = today.strftime("%Y-%m")
+    month = st.text_input("조회 월 (YYYY-MM)", today.strftime("%Y-%m"), max_chars=7)
+    if len(month)!=7 or month[4]!="-" or not month[:4].isdigit() or not month[5:].isdigit() or not 1<=int(month[5:])<=12:
+        st.warning("2026-12 형식으로 입력해 주세요.")
+        month=today.strftime("%Y-%m")
+    categories = load_categories(client,uid)
+    tx, budget_row, cb_rows = month_data(client,uid,month)
+    df = pd.DataFrame(tx)
+    expenses = df.copy() if not df.empty else pd.DataFrame()
+    if not expenses.empty:
+        expenses = expenses[expenses["tx_type"]=="지출"].copy()
+    fixed_budget = int(budget_row.get("fixed_budget",0))
+    living_budget = int(budget_row.get("living_budget",0))
+    fixed_spent = int(expenses.loc[expenses.budget_type=="고정비","net_amount"].sum()) if not expenses.empty else 0
+    living_spent = int(expenses.loc[expenses.budget_type=="생활비","net_amount"].sum()) if not expenses.empty else 0
+    total = fixed_spent + living_spent
+    discount_total = int(expenses.discount_amount.sum()) if not expenses.empty and "discount_amount" in expenses else 0
+    cat_budgets = {(x["budget_type"],x["category"]):int(x["amount"]) for x in cb_rows}
+    st.markdown(f'<div class="hero"><b>MY MONEY</b><div style="font-size:.9rem">이번 달 총지출</div><div style="font-size:2rem;font-weight:800">{won(total)}</div><div>할인 절약 {won(discount_total)}</div></div>',unsafe_allow_html=True)
+    c1,c2=st.columns(2)
+    with c1:
+        st.markdown(f'<div class="metric">고정비 잔액<br><b>{won(fixed_budget-fixed_spent)}</b><br><small>사용 {won(fixed_spent)} / 예산 {won(fixed_budget)}</small></div>',unsafe_allow_html=True)
+        st.progress(min(fixed_spent/fixed_budget,1) if fixed_budget else 0)
+    with c2:
+        st.markdown(f'<div class="metric">생활비 잔액<br><b>{won(living_budget-living_spent)}</b><br><small>사용 {won(living_spent)} / 예산 {won(living_budget)}</small></div>',unsafe_allow_html=True)
+        st.progress(min(living_spent/living_budget,1) if living_budget else 0)
 
-    st.markdown(
-        f"""
-        <div class="hero">
-          <div class="hero-kicker">MY MONEY</div>
-          <div style="font-size:1.35rem;font-weight:800;">나의 재정 대시보드</div>
-          <div style="opacity:.8;font-size:.86rem;">{today.strftime('%Y년 %m월 %d일')}</div>
-        </div>
-        """,
-        unsafe_allow_html=True,
-    )
-    with st.sidebar:
-        st.write("**로그인 계정**")
-        st.caption(email)
-        if st.button("로그아웃", use_container_width=True):
-            try:
-                client.auth.sign_out()
-            finally:
-                for key in ("access_token", "refresh_token", "user_id", "user_email", "display_name"):
-                    st.session_state.pop(key, None)
+    if st.session_state.get("last_feedback"):
+        st.markdown("#### 💬 방금 기록한 지출에 대한 한마디")
+        st.info(st.session_state.last_feedback)
+        if st.button("피드백 닫기", key="close_last_feedback"):
+            st.session_state.pop("last_feedback", None)
             st.rerun()
 
-    month = st.text_input("조회 월 (YYYY-MM)", value=current_month, max_chars=7)
-    if len(month) != 7 or month[4] != "-" or not month[:4].isdigit() or not month[5:].isdigit() or not 1 <= int(month[5:]) <= 12:
-        st.warning("조회 월은 2026-12 형식으로 입력해 주세요.")
-        month = current_month
-
-    try:
-        transactions, budget_rows, category_rows = fetch_month_data(client, user_id, month)
-    except Exception as exc:
-        st.error(f"데이터를 불러오지 못했어요: {exc}")
-        st.stop()
-
-    budget = budget_rows[0] if budget_rows else {}
-    fixed_budget = int(budget.get("fixed_budget", 2_003_155))
-    living_budget = int(budget.get("living_budget", 596_845))
-    category_budget_map = {
-        (row["budget_type"], row["category"]): int(row["amount"])
-        for row in category_rows
-    }
-
-    df = pd.DataFrame(transactions)
-    if df.empty:
-        expenses = pd.DataFrame()
-        incomes = pd.DataFrame()
-    else:
-        expenses = df[df["tx_type"] == "지출"].copy()
-        incomes = df[df["tx_type"] == "수입"].copy()
-
-    fixed_spent = int(expenses.loc[expenses["budget_type"] == "고정비", "net_amount"].sum()) if not expenses.empty else 0
-    living_spent = int(expenses.loc[expenses["budget_type"] == "생활비", "net_amount"].sum()) if not expenses.empty else 0
-    total_spent = fixed_spent + living_spent
-    total_income = int(incomes["net_amount"].sum()) if not incomes.empty else 0
-    saved_discount = int(expenses["discount_amount"].sum()) if not expenses.empty else 0
-    fixed_left = fixed_budget - fixed_spent
-    living_left = living_budget - living_spent
-
-    st.markdown(
-        f"""
-        <div class="hero">
-          <div style="font-size:.82rem;opacity:.82;">이번 달 총지출</div>
-          <div class="hero-total">{money(total_spent)}</div>
-          <div style="display:flex;gap:1rem;flex-wrap:wrap;font-size:.82rem;">
-            <span>수입 {money(total_income)}</span>
-            <span>수입 - 지출 {money(total_income-total_spent)}</span>
-            <span>할인 절약 {money(saved_discount)}</span>
-          </div>
-        </div>
-        """,
-        unsafe_allow_html=True,
-    )
-
-    col1, col2 = st.columns(2)
-    with col1:
-        st.markdown(
-            f'<div class="metric-card"><div class="metric-label">고정비 잔액</div>'
-            f'<div class="metric-value">{money(fixed_left)}</div>'
-            f'<div class="muted">사용 {money(fixed_spent)} / 예산 {money(fixed_budget)}</div></div>',
-            unsafe_allow_html=True,
-        )
-        st.progress(min(max(fixed_spent / fixed_budget, 0), 1) if fixed_budget > 0 else 0)
-    with col2:
-        st.markdown(
-            f'<div class="metric-card"><div class="metric-label">생활비 잔액</div>'
-            f'<div class="metric-value">{money(living_left)}</div>'
-            f'<div class="muted">사용 {money(living_spent)} / 예산 {money(living_budget)}</div></div>',
-            unsafe_allow_html=True,
-        )
-        st.progress(min(max(living_spent / living_budget, 0), 1) if living_budget > 0 else 0)
-
-    with st.expander("세부 카테고리 예산 현황 보기"):
-        if not category_budget_map:
-            st.caption("설정 메뉴에서 보험료, 식비 등의 세부 예산을 입력할 수 있어요.")
+    home, add, stats, ai, settings = st.tabs(["🏠 홈","➕ 지출 입력","📊 통계","✨ AI 코치","⚙️ 설정"])
+    with home:
+        st.subheader("최근 지출")
+        if expenses.empty: st.info("아직 지출 기록이 없어. 첫 지출을 추가해 봐!")
         else:
-            for budget_type, category_list in [("고정비", FIXED_CATEGORIES), ("생활비", LIVING_CATEGORIES)]:
-                configured = [(cat, category_budget_map[(budget_type, cat)]) for cat in category_list if (budget_type, cat) in category_budget_map]
-                if configured:
-                    st.markdown(f"**{budget_type}**")
-                    for cat, cat_budget in configured:
-                        cat_spent = int(expenses.loc[(expenses["budget_type"] == budget_type) & (expenses["category"] == cat), "net_amount"].sum()) if not expenses.empty else 0
-                        st.caption(f"{cat} · 사용 {money(cat_spent)} / 예산 {money(cat_budget)} / 잔액 {money(cat_budget-cat_spent)}")
-                        st.progress(min(max(cat_spent / cat_budget, 0), 1) if cat_budget > 0 else 0)
-
-    tab_home, tab_add, tab_stats, tab_ai, tab_settings = st.tabs(
-        ["🏠 홈", "➕ 거래 입력", "📊 통계", "✨ AI 코치", "⚙️ 설정"]
-    )
-
-    with tab_home:
-        st.subheader("최근 거래 내역")
-        if df.empty:
-            st.info("아직 기록된 거래가 없어요. 거래 입력에서 첫 거래를 추가해 보세요.")
-        else:
-            recent = df.head(10).copy()
-            recent["금액"] = recent.apply(
-                lambda row: ("+" if row["tx_type"] == "수입" else "-") + money(row["net_amount"]),
-                axis=1,
-            )
-            st.dataframe(
-                recent[["tx_date", "merchant", "category", "budget_type", "payment_method", "금액"]]
-                .rename(columns={"tx_date": "날짜", "merchant": "사용처", "category": "카테고리", "budget_type": "예산구분", "payment_method": "결제수단"}),
-                use_container_width=True,
-                hide_index=True,
-            )
-
-    with tab_add:
-        st.subheader("새 거래 기록")
-        with st.form("transaction_form", clear_on_submit=True):
-            tx_type = st.radio("거래 종류", ["지출", "수입"], horizontal=True)
-            tx_date = st.date_input("날짜", value=today)
-            gross = st.number_input("금액 (할인 전 금액)", min_value=1, step=1000, value=10000)
-            merchant = st.text_input("사용처 / 거래처", placeholder="예: 마트, 보험료, 급여")
-            if tx_type == "지출":
-                budget_type = st.radio("예산 구분", ["생활비", "고정비"], horizontal=True)
-                categories = FIXED_CATEGORIES if budget_type == "고정비" else LIVING_CATEGORIES
-                category = st.selectbox("카테고리", categories)
-                payment = st.selectbox("결제 수단", PAYMENT_METHODS)
-                rate = DISCOUNT_RATES.get(payment, 0.0)
-                discount = int(round(gross * rate))
-                net = int(gross - discount)
-                st.info(f"할인율 {rate:.0%} · 할인액 {money(discount)} · 실제 부담액 {money(net)}")
-            else:
-                budget_type = None
-                category = st.selectbox("수입 카테고리", INCOME_CATEGORIES)
-                payment = st.selectbox("입금 수단", ["계좌이체", "현금", "기타"])
-                rate, discount, net = 0.0, 0, int(gross)
-                st.caption("수입은 고정비·생활비 예산에서 차감하지 않습니다.")
-            memo = st.text_input("메모 (선택)")
-            submitted = st.form_submit_button("기록 저장하기", type="primary", use_container_width=True)
-
-        if submitted:
-            if not merchant.strip():
-                st.error("사용처 또는 거래처를 입력해 주세요.")
+            show=expenses.head(15).copy()
+            show["금액"]=show.net_amount.map(won)
+            show["지출 내용"]=show.get("description",pd.Series([""]*len(show),index=show.index)).fillna("")
+            show["사용처"]=show.get("merchant",pd.Series([""]*len(show),index=show.index)).fillna("")
+            st.dataframe(show[["tx_date","description","merchant","category","budget_type","payment_method","금액"]].rename(columns={"tx_date":"날짜","description":"지출 내용","merchant":"사용처","category":"카테고리","budget_type":"예산 구분","payment_method":"결제 수단"}),use_container_width=True,hide_index=True)
+        with st.expander("카테고리별 예산 현황"):
+            for typ in ("고정비","생활비"):
+                st.markdown(f"**{typ}**")
+                for cat in [x["name"] for x in categories if x["budget_type"]==typ]:
+                    b=cat_budgets.get((typ,cat),0)
+                    s=int(expenses.loc[(expenses.budget_type==typ)&(expenses.category==cat),"net_amount"].sum()) if not expenses.empty else 0
+                    if b:
+                        st.caption(f"{cat} · {won(s)} / {won(b)} · 잔액 {won(b-s)}")
+                        st.progress(min(s/b,1) if b else 0)
+    with add:
+        st.subheader("새 지출 기록")
+        with st.form("expense_form",clear_on_submit=True):
+            txdate=st.date_input("날짜",today)
+            description=st.text_input("지출 내용",placeholder="예: 강아지 사료 구매")
+            merchant=st.text_input("사용처 (선택)",placeholder="예: 쿠팡, 마트, 병원")
+            amount=st.number_input("결제 금액 (할인 전)",min_value=1,step=1000,value=10000)
+            typ=st.radio("예산 구분",["생활비","고정비"],horizontal=True)
+            opts=[x["name"] for x in categories if x["budget_type"]==typ]
+            cat=st.selectbox("카테고리",opts if opts else ["카테고리 없음"])
+            payment=st.selectbox("결제 수단",PAYMENT_METHODS)
+            rate=DISCOUNT_RATES.get(payment,0.0)
+            disc=int(round(amount*rate)); net=int(amount-disc)
+            st.info(f"할인율 {rate:.0%} · 할인액 {won(disc)} · 실제 부담액 {won(net)}")
+            memo=st.text_input("메모 (선택)")
+            save=st.form_submit_button("지출 저장하기",type="primary",use_container_width=True)
+        if save:
+            if not description.strip():
+                st.error("지출 내용을 입력해 줘.")
             else:
                 try:
-                    client.table("transactions").insert({
-                        "user_id": user_id,
-                        "tx_date": tx_date.isoformat(),
-                        "tx_type": tx_type,
-                        "budget_type": budget_type,
-                        "category": category,
-                        "merchant": merchant.strip(),
-                        "gross_amount": int(gross),
-                        "discount_rate": float(rate),
-                        "discount_amount": int(discount),
-                        "net_amount": int(net),
-                        "payment_method": payment,
-                        "memo": memo.strip(),
-                    }).execute()
-                    st.success("거래를 안전하게 저장했어요!")
+                    client.table("transactions").insert({"user_id":uid,"tx_date":txdate.isoformat(),"tx_type":"지출","budget_type":typ,"category":cat,"description":description.strip(),"merchant":merchant.strip() or None,"gross_amount":int(amount),"discount_rate":rate,"discount_amount":disc,"net_amount":net,"payment_method":payment,"memo":memo.strip()}).execute()
+                    new_spent=int(expenses.loc[(expenses.budget_type==typ)&(expenses.category==cat),"net_amount"].sum())+net if not expenses.empty else net
+                    cb=cat_budgets.get((typ,cat),0)
+                    fallback=fallback_feedback(description.strip(),net,cat,total+net,cb,new_spent,disc)
+                    api_key=st.secrets.get("OPENAI_API_KEY","")
+                    model=st.secrets.get("OPENAI_MODEL","gpt-5.5")
+                    prompt=(f"방금 기록한 지출: 내용={description}, 사용처={merchant or '미입력'}, 실제 부담액={net}원, 할인액={disc}원, 카테고리={cat}({typ}). "
+                            f"이번 달 총지출은 기록 전 {total}원, 기록 후 {total+net}원. 해당 카테고리 누계는 {new_spent}원, 카테고리 예산은 {cb if cb else '미설정'}원. "
+                            "이 정보만으로 친구처럼 3~4문장 피드백을 해 줘.")
+                    feedback=coach_text(api_key,model,prompt,fallback)
+                    st.session_state.last_feedback=feedback
+                    st.success("지출을 저장했어!")
                     st.rerun()
-                except Exception as exc:
-                    st.error(f"거래 저장에 실패했어요: {exc}")
-
-    with tab_stats:
+                except Exception as e:
+                    st.error(f"저장에 실패했어: {e}")
+    with stats:
         st.subheader("소비 통계")
-        if expenses.empty:
-            st.info("지출 내역이 쌓이면 통계를 보여드릴게요.")
+        if expenses.empty: st.info("지출이 쌓이면 통계를 보여줄게.")
         else:
-            category_totals = expenses.groupby("category")["net_amount"].sum().sort_values(ascending=False)
+            totals=expenses.groupby("category").net_amount.sum().sort_values(ascending=False)
             st.write("카테고리별 지출")
-            st.bar_chart(category_totals)
-            st.write("고정비와 생활비 비교")
-            st.bar_chart(pd.Series({"고정비": fixed_spent, "생활비": living_spent}))
-            st.metric("이번 달 할인 절약액", money(saved_discount))
-            st.metric("할인 전 구매 금액", money(int(expenses["gross_amount"].sum())))
-
-    with tab_ai:
+            st.bar_chart(totals)
+            st.write("고정비와 생활비")
+            st.bar_chart(pd.Series({"고정비":fixed_spent,"생활비":living_spent}))
+            st.metric("할인으로 아낀 금액",won(discount_total))
+            st.metric("할인 전 결제 금액",won(int(expenses.gross_amount.sum())))
+    with ai:
         st.subheader("✨ AI 재정 코치")
-        st.info("현재는 기본 규칙형 피드백입니다. 실제 생성형 AI 연결은 다음 단계에서 진행해요.")
-        st.write(f"이번 달 지출은 {money(total_spent)}, 수입은 {money(total_income)}이에요.")
-        if fixed_left < 0:
-            st.warning(f"고정비 예산을 {money(-fixed_left)} 초과했어요.")
-        if living_left < 0:
-            st.warning(f"생활비 예산을 {money(-living_left)} 초과했어요.")
-        elif living_left < 100_000:
-            st.warning("생활비 잔액이 10만 원 미만이에요. 남은 기간 지출을 점검해 보세요.")
-        if saved_discount:
-            st.success(f"할인으로 {money(saved_discount)}을 절약했어요.")
-        if not expenses.empty:
-            totals = expenses.groupby("category")["net_amount"].sum()
-            st.write(f"가장 많이 지출한 카테고리는 **{totals.idxmax()}**이며 {money(totals.max())}이에요.")
-
-    with tab_settings:
-        st.subheader("월 예산 설정")
-        st.caption(f"{month} 예산을 설정합니다.")
-        with st.form("budget_form"):
-            new_fixed = st.number_input("월 고정비 예산", min_value=0, step=10000, value=fixed_budget)
-            new_living = st.number_input("월 생활비 예산", min_value=0, step=10000, value=living_budget)
-            budget_submit = st.form_submit_button("예산 저장", type="primary", use_container_width=True)
-        if budget_submit:
-            try:
-                client.table("budgets").upsert({
-                    "user_id": user_id,
-                    "month": month,
-                    "fixed_budget": int(new_fixed),
-                    "living_budget": int(new_living),
-                }, on_conflict="user_id,month").execute()
-                st.success("예산을 저장했어요.")
-                st.rerun()
-            except Exception as exc:
-                st.error(f"예산 저장에 실패했어요: {exc}")
-
-        st.divider()
-        st.subheader("세부 카테고리 예산 편집")
-        category_budget_type = st.radio("예산 종류", ["고정비", "생활비"], horizontal=True)
-        category_options = FIXED_CATEGORIES if category_budget_type == "고정비" else LIVING_CATEGORIES
-        category_choice = st.selectbox("편집할 카테고리", category_options)
-        current_category_budget = category_budget_map.get((category_budget_type, category_choice), 0)
-        category_amount = st.number_input("월 예산 (원)", min_value=0, step=10000, value=int(current_category_budget))
-        if st.button("세부 예산 저장", type="primary", use_container_width=True):
-            try:
-                if int(category_amount) == 0:
-                    client.table("category_budgets").delete().eq("user_id", user_id).eq("month", month).eq("budget_type", category_budget_type).eq("category", category_choice).execute()
-                    st.success("세부 예산 설정을 삭제했어요.")
-                else:
-                    client.table("category_budgets").upsert({
-                        "user_id": user_id,
-                        "month": month,
-                        "budget_type": category_budget_type,
-                        "category": category_choice,
-                        "amount": int(category_amount),
-                    }, on_conflict="user_id,month,budget_type,category").execute()
-                    st.success("세부 예산을 저장했어요.")
-                st.rerun()
-            except Exception as exc:
-                st.error(f"세부 예산 저장에 실패했어요: {exc}")
-
-        st.divider()
-        st.subheader("거래 내역 관리")
-        if not df.empty:
-            options = {
-                int(row["id"]): f'{row["tx_date"]} · {row["merchant"]} · {money(row["net_amount"])}'
-                for row in transactions
-            }
-            selected_id = st.selectbox("삭제할 거래 선택", list(options.keys()), format_func=lambda x: options[x])
-            if st.button("선택한 거래 삭제"):
-                try:
-                    client.table("transactions").delete().eq("id", int(selected_id)).eq("user_id", user_id).execute()
-                    st.success("거래를 삭제했어요.")
-                    st.rerun()
-                except Exception as exc:
-                    st.error(f"삭제에 실패했어요: {exc}")
-            csv_df = pd.DataFrame(transactions).drop(columns=["user_id"], errors="ignore")
-            csv_bytes = csv_df.to_csv(index=False).encode("utf-8-sig")
-            st.download_button("이번 달 거래 CSV 다운로드", csv_bytes, "my_money_transactions.csv", "text/csv", use_container_width=True)
+        st.caption("친근한 친구처럼, 숫자의 이유를 설명하고 실천 가능한 조언을 해 줄게.")
+        if expenses.empty:
+            st.info("이번 달 지출을 입력하면 분석할 수 있어.")
         else:
-            st.caption("이번 달 거래 내역이 없습니다.")
-
-    st.divider()
-    st.caption("MY MONEY · Supabase 클라우드 저장 · 사용자별 데이터 분리")
-
+            totals=expenses.groupby("category").net_amount.sum().sort_values(ascending=False)
+            category_lines="\n".join([f"- {k}: {int(v)}원" for k,v in totals.items()])
+            prompt=(f"{month} 지출 분석. 총지출 {total}원, 고정비 {fixed_spent}원(예산 {fixed_budget}원), 생활비 {living_spent}원(예산 {living_budget}원), 할인 절약 {discount_total}원.\n카테고리별 지출:\n{category_lines}\n"
+                    "이 데이터를 바탕으로 3~4문장으로 소비 패턴, 눈여겨볼 점, 다음 달 또는 남은 기간의 현실적인 조언을 해 줘. 수입이나 사용자가 제공하지 않은 정보는 추정하지 마.")
+            if st.button("이번 달 소비 분석하기",type="primary",use_container_width=True):
+                fallback=f"이번 달 지출은 {won(total)}이야. 가장 많이 쓴 분야는 {totals.idxmax()}({won(totals.max())})이고, 할인으로 {won(discount_total)}을 아꼈어. 고정비와 생활비 예산을 각각 비교하면서 다음 소비를 조절해 보자. 큰 지출 하나만 보기보다 반복되는 지출이 어디에 쌓이는지 확인하는 게 도움이 돼."
+                st.session_state.monthly_coach=coach_text(st.secrets.get("OPENAI_API_KEY",""),st.secrets.get("OPENAI_MODEL","gpt-5.5"),prompt,fallback)
+            if st.session_state.get("monthly_coach"): st.info(st.session_state.monthly_coach)
+    with settings:
+        st.subheader("월 예산 설정")
+        with st.form("main_budget"):
+            fb=st.number_input("월 고정비 예산",min_value=0,step=10000,value=fixed_budget)
+            lb=st.number_input("월 생활비 예산",min_value=0,step=10000,value=living_budget)
+            sb=st.form_submit_button("예산 저장",type="primary",use_container_width=True)
+        if sb:
+            client.table("budgets").upsert({"user_id":uid,"month":month,"fixed_budget":int(fb),"living_budget":int(lb)},on_conflict="user_id,month").execute()
+            st.success("예산을 저장했어."); st.rerun()
+        st.divider()
+        st.subheader("카테고리 관리")
+        with st.form("new_cat"):
+            new_name=st.text_input("새 카테고리 이름")
+            new_type=st.selectbox("예산 구분",["고정비","생활비"])
+            add_cat=st.form_submit_button("카테고리 추가")
+        if add_cat:
+            if not new_name.strip(): st.error("카테고리 이름을 입력해 줘.")
+            elif any(x["name"]==new_name.strip() for x in categories): st.error("이미 있는 카테고리야.")
+            else:
+                client.table("user_categories").insert({"user_id":uid,"name":new_name.strip(),"budget_type":new_type}).execute()
+                st.success("카테고리를 추가했어."); st.rerun()
+        for item in categories:
+            with st.expander(f'{item["name"]} · {item["budget_type"]}'):
+                with st.form(f'edit_cat_{item["id"]}'):
+                    edited=st.text_input("이름",item["name"])
+                    edited_type=st.selectbox("구분",["고정비","생활비"],index=0 if item["budget_type"]=="고정비" else 1)
+                    c1,c2=st.columns(2)
+                    update=c1.form_submit_button("수정")
+                    delete=c2.form_submit_button("삭제")
+                if update:
+                    client.table("user_categories").update({"name":edited.strip(),"budget_type":edited_type}).eq("id",item["id"]).eq("user_id",uid).execute()
+                    st.success("수정했어."); st.rerun()
+                if delete:
+                    used=client.table("transactions").select("id",count="exact").eq("user_id",uid).eq("category",item["name"]).limit(1).execute()
+                    if used.count:
+                        st.error("이 카테고리를 사용한 지출 내역이 있어. 거래 내역의 카테고리를 먼저 바꿔 줘.")
+                    else:
+                        client.table("user_categories").delete().eq("id",item["id"]).eq("user_id",uid).execute()
+                        client.table("category_budgets").delete().eq("user_id",uid).eq("category",item["name"]).execute()
+                        st.success("삭제했어."); st.rerun()
+        st.divider()
+        st.subheader("카테고리별 월 예산")
+        bt=st.radio("예산 종류",["고정비","생활비"],horizontal=True,key="cat_budget_type")
+        cats=[x["name"] for x in categories if x["budget_type"]==bt]
+        if cats:
+            selected=st.selectbox("카테고리",cats,key="cat_budget_name")
+            current=cat_budgets.get((bt,selected),0)
+            val=st.number_input("월 예산(원)",min_value=0,step=10000,value=current,key=f"cat_amt_{bt}_{selected}")
+            if st.button("세부 예산 저장"):
+                if val==0:
+                    client.table("category_budgets").delete().eq("user_id",uid).eq("month",month).eq("budget_type",bt).eq("category",selected).execute()
+                else:
+                    client.table("category_budgets").upsert({"user_id":uid,"month":month,"budget_type":bt,"category":selected,"amount":int(val)},on_conflict="user_id,month,budget_type,category").execute()
+                st.success("저장했어."); st.rerun()
+        st.divider()
+        st.subheader("지출 내역 관리")
+        if not expenses.empty:
+            labels={int(r["id"]):f'{r["tx_date"]} · {r.get("description") or r.get("merchant") or "지출"} · {won(r["net_amount"])}' for r in tx if r.get("tx_type")=="지출"}
+            chosen=st.selectbox("삭제할 지출",list(labels),format_func=lambda x:labels[x])
+            if st.button("선택한 지출 삭제"):
+                client.table("transactions").delete().eq("id",chosen).eq("user_id",uid).execute()
+                st.success("삭제했어."); st.rerun()
+            csv=pd.DataFrame(tx).drop(columns=["user_id"],errors="ignore").to_csv(index=False).encode("utf-8-sig")
+            st.download_button("이번 달 CSV 다운로드",csv,"my_money.csv","text/csv",use_container_width=True)
+        else: st.caption("이번 달 지출 내역이 없어.")
+    with st.sidebar:
+        st.caption(st.session_state.get("user_email",""))
+        if st.button("로그아웃",use_container_width=True):
+            try: client.auth.sign_out()
+            finally:
+                for k in ("access_token","refresh_token","user_id","user_email"): st.session_state.pop(k,None)
+            st.rerun()
+    st.caption("MY MONEY · Supabase 사용자별 데이터 분리")
 
 def main():
-    try:
-        client = make_client()
-    except Exception as exc:
-        st.error(f"Supabase 클라이언트를 초기화하지 못했어요: {exc}")
+    try: client=supabase_client()
+    except Exception:
+        st.error("Supabase 연결 설정을 확인해 줘. Streamlit Secrets에 [supabase] url과 anon_key가 필요해.")
+        st.code('[supabase]\nurl = "https://프로젝트ID.supabase.co"\nanon_key = "Supabase publishable 또는 anon key"')
         st.stop()
+    if not st.session_state.get("access_token"):
+        auth_page(client); return
+    if not restore_session(client):
+        st.warning("로그인 세션이 만료됐어. 다시 로그인해 줘.")
+        auth_page(client); return
+    main_app(client,st.session_state.user_id)
 
-    if "access_token" not in st.session_state:
-        # auth_screen()에서 로그인/회원가입 화면의 타이틀을 한 번만 표시합니다.
-        auth_screen(client)
-        return
-
-    if not restore_auth_session(client):
-        st.warning("로그인 세션이 만료되었어요. 다시 로그인해 주세요.")
-        auth_screen(client)
-        return
-
-    user_id = st.session_state.get("user_id")
-    if not user_id:
-        st.error("사용자 정보를 확인할 수 없어요. 다시 로그인해 주세요.")
-        return
-
-    save_profile_if_needed(client, user_id)
-    main_app(client, user_id)
-
-
-if __name__ == "__main__":
+if __name__=="__main__":
     main()
