@@ -85,6 +85,17 @@ def connect_db():
         )
         """
     )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS category_budgets (
+            month TEXT NOT NULL,
+            budget_type TEXT NOT NULL,
+            category TEXT NOT NULL,
+            amount INTEGER NOT NULL,
+            PRIMARY KEY (month, budget_type, category)
+        )
+        """
+    )
     conn.commit()
     return conn
 
@@ -112,6 +123,39 @@ def save_budget(month, fixed, living):
             living_budget=excluded.living_budget
         """,
         (month, int(fixed), int(living)),
+    )
+    conn.commit()
+
+
+FIXED_CATEGORIES = ["보험", "주택담보대출", "관리비", "통신비", "저축·투자", "정기구독", "기타 고정비"]
+LIVING_CATEGORIES = ["식비", "카페·간식", "쇼핑", "교통", "의료", "반려동물", "문화·여가", "여행", "경조사", "기타 생활비"]
+
+
+def get_category_budgets(month):
+    rows = conn.execute(
+        "SELECT budget_type, category, amount FROM category_budgets WHERE month = ?",
+        (month,),
+    ).fetchall()
+    return {(row[0], row[1]): int(row[2]) for row in rows}
+
+
+def save_category_budget(month, budget_type, category, amount):
+    conn.execute(
+        """
+        INSERT INTO category_budgets(month, budget_type, category, amount)
+        VALUES (?, ?, ?, ?)
+        ON CONFLICT(month, budget_type, category)
+        DO UPDATE SET amount=excluded.amount
+        """,
+        (month, budget_type, category, int(amount)),
+    )
+    conn.commit()
+
+
+def delete_category_budget(month, budget_type, category):
+    conn.execute(
+        "DELETE FROM category_budgets WHERE month=? AND budget_type=? AND category=?",
+        (month, budget_type, category),
     )
     conn.commit()
 
@@ -241,6 +285,21 @@ with m2:
     )
     st.progress(min(max(living_spent / living_budget, 0), 1) if living_budget > 0 else 0)
 
+category_budget_map = get_category_budgets(month)
+with st.expander("세부 카테고리 예산 현황 보기"):
+    if not category_budget_map:
+        st.caption("아직 세부 예산을 설정하지 않았어요. 설정 메뉴에서 보험료, 식비 등의 예산을 입력할 수 있어요.")
+    else:
+        for budget_type, category_list in [("고정비", FIXED_CATEGORIES), ("생활비", LIVING_CATEGORIES)]:
+            configured = [(cat, category_budget_map[(budget_type, cat)]) for cat in category_list if (budget_type, cat) in category_budget_map]
+            if configured:
+                st.markdown(f"**{budget_type}**")
+                for cat, cat_budget in configured:
+                    cat_spent = int(expenses.loc[(expenses["예산구분"] == budget_type) & (expenses["카테고리"] == cat), "실제 금액"].sum()) if not expenses.empty else 0
+                    cat_left = cat_budget - cat_spent
+                    st.caption(f"{cat} · 사용 {money(cat_spent)} / 예산 {money(cat_budget)} / 잔액 {money(cat_left)}")
+                    st.progress(min(max(cat_spent / cat_budget, 0), 1) if cat_budget > 0 else 0)
+
 st.write("")
 tab_home, tab_add, tab_stats, tab_ai, tab_settings = st.tabs(
     ["🏠 홈", "➕ 거래 입력", "📊 통계", "✨ AI 코치", "⚙️ 설정"]
@@ -272,9 +331,9 @@ with tab_add:
         if tx_type == "지출":
             budget_type = st.radio("예산 구분", ["생활비", "고정비"], horizontal=True)
             if budget_type == "고정비":
-                categories = ["보험", "주택담보대출", "관리비", "통신비", "저축·투자", "정기구독", "기타 고정비"]
+                categories = FIXED_CATEGORIES
             else:
-                categories = ["식비", "카페·간식", "쇼핑", "교통", "의료", "반려동물", "문화·여가", "여행", "경조사", "기타 생활비"]
+                categories = LIVING_CATEGORIES
             category = st.selectbox("카테고리", categories)
             payment = st.selectbox(
                 "결제 수단",
@@ -380,6 +439,36 @@ with tab_settings:
         st.rerun()
 
     st.divider()
+    st.subheader("세부 카테고리 예산 편집")
+    st.caption("보험료, 관리비, 식비처럼 항목별 월 예산을 따로 설정할 수 있어요. 이 금액은 고정비·생활비 전체 예산 안에서 세부 관리용으로 사용됩니다.")
+    category_budget_type = st.radio("예산 종류", ["고정비", "생활비"], horizontal=True, key="category_budget_type")
+    category_options = FIXED_CATEGORIES if category_budget_type == "고정비" else LIVING_CATEGORIES
+    category_choice = st.selectbox("편집할 카테고리", category_options, key="category_budget_choice")
+    current_category_budget = get_category_budgets(month).get((category_budget_type, category_choice), 0)
+    category_amount = st.number_input(
+        f"{category_choice} 월 예산 (원)",
+        min_value=0,
+        step=10000,
+        value=int(current_category_budget),
+        key=f"category_amount_{month}_{category_budget_type}_{category_choice}",
+        help="0원을 저장하면 해당 카테고리의 세부 예산 설정을 삭제합니다.",
+    )
+    if st.button("세부 예산 저장", type="primary", use_container_width=True):
+        if int(category_amount) == 0:
+            delete_category_budget(month, category_budget_type, category_choice)
+            st.success(f"{category_choice} 세부 예산 설정을 해제했어요.")
+        else:
+            save_category_budget(month, category_budget_type, category_choice, int(category_amount))
+            st.success(f"{category_choice} 월 예산을 {money(category_amount)}으로 저장했어요.")
+        st.rerun()
+
+    saved_category_budgets = get_category_budgets(month)
+    if saved_category_budgets:
+        st.markdown("**현재 설정된 세부 예산**")
+        for (saved_type, saved_category), saved_amount in sorted(saved_category_budgets.items()):
+            st.write(f"- {saved_type} · {saved_category}: **{money(saved_amount)}**")
+
+    st.divider()
     st.subheader("거래 내역 관리")
     all_df = load_transactions()
     if all_df.empty:
@@ -410,6 +499,6 @@ with tab_settings:
 
 st.divider()
 st.caption(
-    "MY MONEY 초기 버전 · 개인용 가계부 | 현재 SQLite 로컬 저장 방식입니다. "
+    "MY MONEY 초기 버전 · 개인용 가계부 | 현재 SQLite 로컬 저장 방식입니다. 세부 카테고리 예산 편집 기능을 포함합니다. "
     "온라인 배포 전에는 Supabase 등 영구 데이터베이스 연결과 접근 보호 설정이 필요합니다."
 )
