@@ -511,16 +511,7 @@ def main():
         st.stop()
 
     if "access_token" not in st.session_state:
-        st.markdown(
-            """
-            <div class="hero">
-              <div class="hero-kicker">MY MONEY</div>
-              <div style="font-size:1.55rem;font-weight:800;">나만의 AI 가계부</div>
-              <div style="opacity:.85;">나의 소비를 기록하고, 나의 예산을 관리하세요.</div>
-            </div>
-            """,
-            unsafe_allow_html=True,
-        )
+        # auth_screen()에서 로그인/회원가입 화면의 타이틀을 한 번만 표시합니다.
         auth_screen(client)
         return
 
